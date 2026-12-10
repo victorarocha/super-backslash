@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "victorarocha.super-backslash",
+  "name": "super+backslash",
+  "version": "1.0.0",
+  "author": "victorarocha",
+  "description": "Centered search-bar overlay for translation, improving selected text, and quick chat with the default Omarchy agent",
+  "kinds": [
+    "overlay"
+  ],
+  "entryPoints": {
+    "overlay": "QuickBar.qml"
+  }
+}
