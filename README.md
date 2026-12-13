@@ -2,6 +2,8 @@
 
 An [Omarchy](https://omarchy.org) shell overlay plugin (`victorarocha.super-backslash`) that provides a centered command bar for quick translation, improving selected or entered text, and chatting with your default Omarchy AI agent.
 
+![super+backslash overlay](images/screenshot.jpg)
+
 ## Features
 
 - **Translate (`tr <text>`)**: Translate text through LibreTranslate, Google Cloud Translation, or DeepL (`bin/translate.py`). Cycle target languages with `Tab` and source languages with `Shift+Tab`. Choose the provider and API key(s) in settings.
