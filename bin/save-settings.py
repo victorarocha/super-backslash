@@ -47,6 +47,10 @@ def main() -> int:
         "translateTo",
         "translateFromLanguages",
         "translateToLanguages",
+        "translateProvider",
+        "translateApiKey",
+        "googleTranslateApiKey",
+        "deeplApiKey",
         "ittPrompt",
     ):
         if key in incoming:

@@ -25,8 +25,12 @@ Item {
   // Settings (persisted in ~/.config/omarchy/shell.json under plugins[])
   property string defaultFromLang: "auto"
   property string defaultToLang: "es"
-  property var fromLanguages: ["auto", "en", "es", "fr", "de", "pt", "it", "ja", "zh-CN"]
-  property var toLanguages: ["es", "en", "fr", "de", "pt", "it", "ja", "zh-CN"]
+  property var fromLanguages: ["auto", "en", "es", "fr", "de", "pt", "it", "ja", "zh-Hans"]
+  property var toLanguages: ["es", "en", "fr", "de", "pt", "it", "ja", "zh-Hans"]
+  property string translateProvider: "libretranslate"
+  property string translateApiKey: ""
+  property string googleTranslateApiKey: ""
+  property string deeplApiKey: ""
   readonly property string defaultIttPrompt: "Improve the text below for clarity, flow, and readability while keeping my original meaning and voice. Fix any grammar or awkward phrasing, cut unnecessary fluff, and keep the tone natural and direct. Do not invent facts or add new information. Only output the improved text."
   property string ittPrompt: defaultIttPrompt
 
@@ -40,7 +44,11 @@ Item {
   property string errorText: ""
   property string statusBanner: ""
   property var chatMessages: []
+  property string chatSessionId: ""
+  property bool chatSessionEstablished: false
+  property string streamingAgentText: ""
   property string pendingMode: ""
+  property bool calcLive: false
   property string pendingUserPrompt: ""
   property string capturedSelection: ""
 
@@ -63,12 +71,14 @@ Item {
   readonly property string rawInput: searchInput.text
   readonly property string trimmedInput: rawInput.trim()
   readonly property bool isTranslateMode: !settingsOpen && !chatMode && (/^tr(\s|$)/i.test(rawInput))
+  readonly property bool isCalcMode: !settingsOpen && !chatMode && (/^c(\s|$)/i.test(rawInput))
   readonly property bool isIttMode: !settingsOpen && !chatMode && (/^itt(\s|$)/i.test(trimmedInput))
 
   readonly property string modeBadge: {
     if (settingsOpen) return strings.t("mode.settings")
     if (chatMode) return strings.t("mode.chat")
     if (isTranslateMode) return activeFromLang.toUpperCase() + " → " + activeToLang.toUpperCase()
+    if (isCalcMode) return strings.t("mode.calc")
     if (isIttMode) return strings.t("mode.itt")
     return strings.t("mode.search")
   }
@@ -77,7 +87,10 @@ Item {
     if (settingsOpen) return strings.t("hint.settings")
     if (chatMode) return strings.t("hint.chat")
     if (isTranslateMode) return strings.t("hint.translate").arg(activeToLang).arg(activeFromLang)
-    if (isIttMode) return strings.t("hint.itt")
+    if (isCalcMode) return strings.t("hint.calc")
+    if (isIttMode) return (root.resultText.length > 0 && (root.pendingMode === "itt" || root.pendingMode === "itt-inline"))
+      ? strings.t("hint.ittResult")
+      : strings.t("hint.itt")
     return strings.t("hint.idle")
   }
 
@@ -107,6 +120,15 @@ Item {
     return fallback
   }
 
+  function normalizeTranslateProvider(value) {
+    var provider = String(value || "").trim().toLowerCase()
+    if (provider === "google" || provider === "googletranslate" || provider === "google-translate")
+      return "google"
+    if (provider === "deepl" || provider === "deepl.com")
+      return "deepl"
+    return "libretranslate"
+  }
+
   function loadSettingsFromJson(raw) {
     try {
       var doc = JSON.parse(raw)
@@ -120,6 +142,14 @@ Item {
             root.defaultToLang = entry.translateTo.trim()
           root.fromLanguages = root.parseLangList(entry.translateFromLanguages, root.fromLanguages)
           root.toLanguages = root.parseLangList(entry.translateToLanguages, root.toLanguages)
+          if (typeof entry.translateProvider === "string" && entry.translateProvider.trim() !== "")
+            root.translateProvider = root.normalizeTranslateProvider(entry.translateProvider)
+          if (typeof entry.translateApiKey === "string")
+            root.translateApiKey = entry.translateApiKey.trim()
+          if (typeof entry.googleTranslateApiKey === "string")
+            root.googleTranslateApiKey = entry.googleTranslateApiKey.trim()
+          if (typeof entry.deeplApiKey === "string")
+            root.deeplApiKey = entry.deeplApiKey.trim()
           if (typeof entry.ittPrompt === "string" && entry.ittPrompt.trim() !== "")
             root.ittPrompt = entry.ittPrompt.trim()
           break
@@ -134,15 +164,46 @@ Item {
     }
   }
 
+  function generateUuid() {
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function(c) {
+      var r = Math.floor(Math.random() * 16)
+      var v = c === "x" ? r : ((r & 0x3) | 0x8)
+      return v.toString(16)
+    })
+  }
+
+  function clearChat() {
+    stopActiveProcesses()
+    root.chatMode = false
+    root.chatMessages = []
+    root.chatSessionId = ""
+    root.chatSessionEstablished = false
+    root.streamingAgentText = ""
+    root.resultText = ""
+    root.errorText = ""
+  }
+
+  function scrollChatToBottom() {
+    Qt.callLater(function() {
+      if (chatFlickable.contentHeight > chatFlickable.height)
+        chatFlickable.contentY = chatFlickable.contentHeight - chatFlickable.height
+    })
+  }
+
   function open(payloadJson) {
     root.opened = true
     root.settingsOpen = false
-    root.chatMode = false
     root.busy = false
+    root.streamingAgentText = ""
+    if (root.chatMessages.length === 0) {
+      root.chatMode = false
+    } else {
+      root.chatMode = true
+      root.scrollChatToBottom()
+    }
     root.resultText = ""
     root.errorText = ""
     root.statusBanner = ""
-    root.chatMessages = []
     root.activeFromLang = root.defaultFromLang
     root.activeToLang = root.defaultToLang
     searchInput.text = ""
@@ -170,7 +231,10 @@ Item {
 
   function stopActiveProcesses() {
     if (translateProc.running) translateProc.running = false
+    if (calcProc.running) calcProc.running = false
     if (agentProc.running) agentProc.running = false
+    if (chatAgentProc.running) chatAgentProc.running = false
+    root.streamingAgentText = ""
     root.busy = false
   }
 
@@ -211,6 +275,40 @@ Item {
     root.resultText = ""
     root.busy = true
     root.pendingMode = "tr"
+    var provider = root.normalizeTranslateProvider(root.translateProvider)
+    var env = { TRANSLATE_PROVIDER: provider }
+    if (provider === "google") {
+      var googleKey = root.googleTranslateApiKey.trim()
+      if (googleKey.length === 0)
+        googleKey = String(Quickshell.env("GOOGLE_TRANSLATE_API_KEY") || "").trim()
+      if (googleKey.length === 0) {
+        root.busy = false
+        root.errorText = strings.t("error.missingGoogleApiKey")
+        return
+      }
+      env.GOOGLE_TRANSLATE_API_KEY = googleKey
+    } else if (provider === "deepl") {
+      var deeplKey = root.deeplApiKey.trim()
+      if (deeplKey.length === 0)
+        deeplKey = String(Quickshell.env("DEEPL_API_KEY") || "").trim()
+      if (deeplKey.length === 0) {
+        root.busy = false
+        root.errorText = strings.t("error.missingDeeplApiKey")
+        return
+      }
+      env.DEEPL_API_KEY = deeplKey
+    } else {
+      var libreKey = root.translateApiKey.trim()
+      if (libreKey.length === 0)
+        libreKey = String(Quickshell.env("LIBRETRANSLATE_API_KEY") || "").trim()
+      if (libreKey.length === 0) {
+        root.busy = false
+        root.errorText = strings.t("error.missingApiKey")
+        return
+      }
+      env.LIBRETRANSLATE_API_KEY = libreKey
+    }
+    translateProc.environment = env
     translateProc.command = [
       root.pluginDir + "/bin/translate.py",
       root.activeFromLang,
@@ -218,6 +316,31 @@ Item {
       query
     ]
     translateProc.running = true
+  }
+
+  function extractCalcQuery(text) {
+    return text.replace(/^c\s*/i, "").trim()
+  }
+
+  function runCalc(query, live) {
+    liveCalcTimer.stop()
+    if (!query) {
+      if (!live) root.errorText = strings.t("error.emptyCalc")
+      return
+    }
+    stopActiveProcesses()
+    root.calcLive = !!live
+    root.errorText = ""
+    if (!live) {
+      root.resultText = ""
+      root.busy = true
+    }
+    root.pendingMode = "calc"
+    calcProc.command = [
+      root.pluginDir + "/bin/calc.py",
+      query
+    ]
+    calcProc.running = true
   }
 
   function extractIttQuery(text) {
@@ -252,6 +375,27 @@ Item {
     agentProc.running = true
   }
 
+  function handleChatStreamLine(line) {
+    var trimmed = String(line || "").trim()
+    if (!trimmed) return
+    try {
+      var ev = JSON.parse(trimmed)
+      if (!ev || typeof ev !== "object") return
+      if (ev.event === "session" && typeof ev.id === "string" && ev.id.length > 0) {
+        root.chatSessionId = ev.id
+        root.chatSessionEstablished = true
+      } else if (ev.event === "delta" && typeof ev.text === "string") {
+        root.streamingAgentText += ev.text
+        root.scrollChatToBottom()
+      } else if (ev.event === "replace" && typeof ev.text === "string") {
+        root.streamingAgentText = ev.text
+        root.scrollChatToBottom()
+      }
+    } catch (e) {
+      // Ignore non-JSON lines
+    }
+  }
+
   function sendChatMessage(message) {
     var trimmed = message.trim()
     if (!trimmed) return
@@ -261,15 +405,29 @@ Item {
     root.busy = true
     root.pendingMode = "chat"
     root.pendingUserPrompt = trimmed
+    root.streamingAgentText = ""
 
     var next = root.chatMessages.slice()
     next.push({ role: "user", text: trimmed })
     root.chatMessages = next
     searchInput.text = ""
 
-    // Build compact conversation context for follow-ups
+    var supportsNativeSession = (root.activeAgent === "grok" || root.activeAgent === "claude")
+    var cmd = [root.pluginDir + "/bin/ask-agent.sh", "--stream"]
     var prompt = trimmed
-    if (root.chatMessages.length > 1) {
+
+    if (supportsNativeSession) {
+      if (root.chatSessionId.length === 0) {
+        root.chatSessionId = root.generateUuid()
+        root.chatSessionEstablished = false
+      }
+      if (root.chatSessionEstablished) {
+        cmd.push("--session", root.chatSessionId)
+      } else {
+        cmd.push("--new-session", root.chatSessionId)
+      }
+    } else if (root.chatMessages.length > 1) {
+      // Build compact conversation context for agents without native session resume
       var lines = []
       var start = Math.max(0, root.chatMessages.length - 8)
       for (var i = start; i < root.chatMessages.length - 1; i++) {
@@ -280,18 +438,23 @@ Item {
       prompt = lines.join("\n\n")
     }
 
-    agentProc.command = [root.pluginDir + "/bin/ask-agent.sh", prompt]
-    agentProc.running = true
-    Qt.callLater(function() {
-      if (chatFlickable.contentHeight > chatFlickable.height)
-        chatFlickable.contentY = chatFlickable.contentHeight - chatFlickable.height
-    })
+    cmd.push("--", prompt)
+    chatAgentProc.command = cmd
+    chatAgentProc.running = true
+    root.scrollChatToBottom()
   }
 
   function copyText(str) {
     if (!str) return
     Quickshell.execDetached(["wl-copy", "--", str])
     root.showToast(strings.t("status.copied"))
+  }
+
+  function pasteResultText() {
+    var str = root.resultText
+    if (!str) return
+    root.dismiss()
+    Quickshell.execDetached(["omarchy-clipboard-paste-text", "--universal", str])
   }
 
   function copyCurrentOutput() {
@@ -315,6 +478,10 @@ Item {
     toLangField.text = root.defaultToLang
     fromListField.text = root.fromLanguages.join(", ")
     toListField.text = root.toLanguages.join(", ")
+    providerField.text = root.translateProvider
+    apiKeyField.text = root.translateApiKey
+    googleApiKeyField.text = root.googleTranslateApiKey
+    deeplApiKeyField.text = root.deeplApiKey
     ittPromptField.text = root.ittPrompt
     Qt.callLater(function() { fromLangField.forceActiveFocus() })
   }
@@ -340,6 +507,10 @@ Item {
     var newFromList = parseCsvList(fromListField.text, root.fromLanguages)
     var newToList = parseCsvList(toListField.text, root.toLanguages)
     var newPrompt = ittPromptField.text.trim() || root.defaultIttPrompt
+    var newProvider = root.normalizeTranslateProvider(providerField.text)
+    var newApiKey = apiKeyField.text.trim()
+    var newGoogleApiKey = googleApiKeyField.text.trim()
+    var newDeeplApiKey = deeplApiKeyField.text.trim()
 
     if (newFromList.indexOf(newFrom) === -1) newFromList.unshift(newFrom)
     if (newToList.indexOf(newTo) === -1) newToList.unshift(newTo)
@@ -348,6 +519,10 @@ Item {
     root.defaultToLang = newTo
     root.fromLanguages = newFromList
     root.toLanguages = newToList
+    root.translateProvider = newProvider
+    root.translateApiKey = newApiKey
+    root.googleTranslateApiKey = newGoogleApiKey
+    root.deeplApiKey = newDeeplApiKey
     root.ittPrompt = newPrompt
     root.activeFromLang = newFrom
     root.activeToLang = newTo
@@ -357,6 +532,10 @@ Item {
       translateTo: newTo,
       translateFromLanguages: newFromList,
       translateToLanguages: newToList,
+      translateProvider: newProvider,
+      translateApiKey: newApiKey,
+      googleTranslateApiKey: newGoogleApiKey,
+      deeplApiKey: newDeeplApiKey,
       ittPrompt: newPrompt
     })
     saveSettingsProc.command = [root.pluginDir + "/bin/save-settings.py", payload]
@@ -370,6 +549,18 @@ Item {
     interval: 2200
     repeat: false
     onTriggered: root.statusBanner = ""
+  }
+
+  Timer {
+    id: liveCalcTimer
+    interval: 120
+    repeat: false
+    onTriggered: {
+      if (root.isCalcMode) {
+        var q = root.extractCalcQuery(searchInput.text)
+        if (q.length > 0) root.runCalc(q, true)
+      }
+    }
   }
 
   Process {
@@ -421,6 +612,59 @@ Item {
       root.busy = false
       if (code !== 0 && root.errorText.length === 0)
         root.errorText = "Translation failed (exit " + code + ")."
+    }
+  }
+
+  Process {
+    id: calcProc
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var out = text.trim()
+        if (out.length > 0) {
+          root.resultText = out
+          root.errorText = ""
+        }
+      }
+    }
+    stderr: StdioCollector {
+      onStreamFinished: {
+        var err = text.trim()
+        if (!root.calcLive && err.length > 0 && root.resultText.length === 0) root.errorText = err
+      }
+    }
+    onExited: function(code) {
+      root.busy = false
+      if (!root.calcLive && code !== 0 && root.errorText.length === 0)
+        root.errorText = "Calculation failed (exit " + code + ")."
+    }
+  }
+
+  Process {
+    id: chatAgentProc
+    stdout: SplitParser {
+      onRead: function(line) {
+        root.handleChatStreamLine(line)
+      }
+    }
+    stderr: StdioCollector {
+      onStreamFinished: {
+        var err = text.trim()
+        if (err.length > 0) root.errorText = err
+      }
+    }
+    onExited: function(code) {
+      root.busy = false
+      var finalText = root.streamingAgentText.trim()
+      if (finalText.length > 0) {
+        var next = root.chatMessages.slice()
+        next.push({ role: "agent", text: finalText })
+        root.chatMessages = next
+        if (root.chatSessionId.length > 0) root.chatSessionEstablished = true
+        root.scrollChatToBottom()
+      }
+      root.streamingAgentText = ""
+      if (code !== 0 && root.errorText.length === 0)
+        root.errorText = "Agent command failed (exit " + code + ")."
     }
   }
 
@@ -518,7 +762,7 @@ Item {
             height: Math.max(Style.space(28), Style.font.body + Style.space(10))
             width: badgeText.implicitWidth + Style.space(16)
             radius: root.cornerRadius
-            color: (root.isTranslateMode || root.isIttMode || root.chatMode) ? root.accentBg : Qt.rgba(root.fgColor.r, root.fgColor.g, root.fgColor.b, 0.12)
+            color: (root.isTranslateMode || root.isCalcMode || root.isIttMode || root.chatMode) ? root.accentBg : Qt.rgba(root.fgColor.r, root.fgColor.g, root.fgColor.b, 0.12)
             anchors.verticalCenter: parent.verticalCenter
 
             Text {
@@ -526,7 +770,7 @@ Item {
               textFormat: Text.PlainText
               anchors.centerIn: parent
               text: root.modeBadge
-              color: (root.isTranslateMode || root.isIttMode || root.chatMode) ? root.accentFg : root.fgColor
+              color: (root.isTranslateMode || root.isCalcMode || root.isIttMode || root.chatMode) ? root.accentFg : root.fgColor
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               font.bold: true
@@ -565,15 +809,29 @@ Item {
               clip: true
               focus: true
 
+              onTextChanged: {
+                if (root.isCalcMode) {
+                  var q = root.extractCalcQuery(text)
+                  if (q.length > 0) {
+                    liveCalcTimer.restart()
+                  } else {
+                    liveCalcTimer.stop()
+                    if (root.pendingMode === "calc") {
+                      root.resultText = ""
+                      root.errorText = ""
+                    }
+                  }
+                } else {
+                  liveCalcTimer.stop()
+                }
+              }
+
               Keys.onPressed: function(event) {
                 if (event.key === Qt.Key_Escape) {
                   if (searchInput.text.length > 0) {
                     searchInput.text = ""
                   } else if (root.chatMode || root.resultText.length > 0 || root.errorText.length > 0) {
-                    root.chatMode = false
-                    root.chatMessages = []
-                    root.resultText = ""
-                    root.errorText = ""
+                    root.clearChat()
                   } else {
                     root.dismiss()
                   }
@@ -594,15 +852,22 @@ Item {
                 } else if (event.key === Qt.Key_Tab) {
                   if (root.isTranslateMode) {
                     root.cycleToLanguage()
-                  } else if (!root.isIttMode && root.trimmedInput.length > 0) {
+                  } else if (!root.isIttMode && !root.isCalcMode && root.trimmedInput.length > 0) {
                     root.sendChatMessage(root.trimmedInput)
                   }
                   event.accepted = true
+                } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && (event.modifiers & Qt.ControlModifier)) {
+                  if (!root.chatMode && (root.pendingMode === "itt" || root.pendingMode === "itt-inline") && root.resultText.length > 0) {
+                    root.pasteResultText()
+                    event.accepted = true
+                  }
                 } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                   if (root.chatMode) {
                     root.sendChatMessage(root.trimmedInput)
                   } else if (root.isTranslateMode) {
                     root.runTranslate(root.extractTranslateQuery(searchInput.text))
+                  } else if (root.isCalcMode) {
+                    root.runCalc(root.extractCalcQuery(searchInput.text), false)
                   } else if (root.isIttMode) {
                     root.runItt()
                   } else if (root.trimmedInput.length > 0) {
@@ -687,11 +952,13 @@ Item {
           width: parent.width
           text: root.pendingMode === "tr"
             ? strings.t("status.translating")
-            : (root.pendingMode === "itt-inline"
-              ? strings.t("status.improvingEntered")
-              : (root.pendingMode === "itt"
-                ? strings.t("status.improving")
-                : strings.t("status.thinking").arg(root.activeAgent)))
+            : (root.pendingMode === "calc"
+              ? strings.t("status.calculating")
+              : (root.pendingMode === "itt-inline"
+                ? strings.t("status.improvingEntered")
+                : (root.pendingMode === "itt"
+                  ? strings.t("status.improving")
+                  : strings.t("status.thinking").arg(root.activeAgent))))
           color: root.fgColor
           opacity: 0.78
           font.family: root.fontFamily
@@ -739,7 +1006,8 @@ Item {
                 text: root.resultText
                 color: root.fgColor
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.body
+                font.pixelSize: root.pendingMode === "calc" ? Math.round(Style.font.title * 1.6) : Style.font.body
+                font.bold: root.pendingMode === "calc"
               }
             }
 
@@ -747,6 +1015,33 @@ Item {
               id: resultActionsRow
               spacing: Style.spacing.sm
               anchors.right: parent.right
+
+              Rectangle {
+                visible: root.pendingMode === "itt" || root.pendingMode === "itt-inline"
+                width: pasteBtnText.implicitWidth + Style.space(18)
+                height: Style.space(28)
+                radius: root.cornerRadius
+                color: pasteBtnMouse.containsMouse ? root.accentBg : Qt.rgba(root.fgColor.r, root.fgColor.g, root.fgColor.b, 0.12)
+
+                Text {
+                  id: pasteBtnText
+                  textFormat: Text.PlainText
+                  anchors.centerIn: parent
+                  text: strings.t("button.paste")
+                  color: pasteBtnMouse.containsMouse ? root.accentFg : root.fgColor
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+
+                MouseArea {
+                  id: pasteBtnMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.pasteResultText()
+                }
+              }
 
               Rectangle {
                 width: copyBtnText.implicitWidth + Style.space(18)
@@ -964,9 +1259,74 @@ Item {
                 }
               }
 
-              // Inline thinking status while agent is responding
+              // Live streaming agent message
+              Column {
+                visible: root.busy && root.streamingAgentText.length > 0
+                width: chatListCol.width
+                spacing: Style.space(4)
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: root.activeAgent
+                  color: root.themeAccent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+
+                Repeater {
+                  model: (root.busy && root.streamingAgentText.length > 0)
+                    ? MarkdownBlocks.parseBlocks(root.streamingAgentText, root.inlineCodeBgHex)
+                    : []
+
+                  Item {
+                    required property var modelData
+                    width: chatListCol.width
+                    implicitHeight: modelData.type === "code" ? streamCodeCard.implicitHeight : streamMdText.implicitHeight
+                    height: implicitHeight
+
+                    Text {
+                      id: streamMdText
+                      visible: modelData.type !== "code"
+                      textFormat: Text.RichText
+                      width: parent.width
+                      wrapMode: Text.Wrap
+                      text: modelData.html
+                      color: root.fgColor
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.body
+                    }
+
+                    Rectangle {
+                      id: streamCodeCard
+                      visible: modelData.type === "code"
+                      width: parent.width
+                      implicitHeight: streamCodeText.implicitHeight + Style.space(16)
+                      height: implicitHeight
+                      radius: Math.max(4, root.cornerRadius - 2)
+                      color: Qt.rgba(0, 0, 0, 0.28)
+                      border.width: 1
+                      border.color: Qt.rgba(root.fgColor.r, root.fgColor.g, root.fgColor.b, 0.12)
+
+                      Text {
+                        id: streamCodeText
+                        anchors.fill: parent
+                        anchors.margins: Style.space(8)
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WrapAnywhere
+                        text: modelData.raw
+                        color: root.fgColor
+                        font.family: "monospace"
+                        font.pixelSize: Math.max(11, Style.font.body - 1)
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Inline thinking status while waiting for first token
               Text {
-                visible: root.busy
+                visible: root.busy && root.streamingAgentText.length === 0
                 textFormat: Text.PlainText
                 width: parent.width
                 text: strings.t("status.thinking").arg(root.activeAgent)
@@ -1135,6 +1495,157 @@ Item {
                 anchors.fill: parent
                 anchors.margins: Style.space(8)
                 verticalAlignment: TextInput.AlignVCenter
+                color: root.fgColor
+                selectionColor: root.accentBg
+                selectedTextColor: root.accentFg
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                clip: true
+                KeyNavigation.tab: providerField
+                Keys.onEscapePressed: root.closeSettings()
+                Keys.onReturnPressed: root.saveSettings()
+              }
+            }
+          }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(4)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("settings.provider")
+              color: root.fgColor
+              opacity: 0.72
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+
+            Rectangle {
+              width: parent.width
+              height: Style.space(34)
+              radius: root.cornerRadius
+              color: Qt.rgba(root.fgColor.r, root.fgColor.g, root.fgColor.b, 0.08)
+
+              TextInput {
+                id: providerField
+                anchors.fill: parent
+                anchors.margins: Style.space(8)
+                verticalAlignment: TextInput.AlignVCenter
+                color: root.fgColor
+                selectionColor: root.accentBg
+                selectedTextColor: root.accentFg
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                clip: true
+                KeyNavigation.tab: apiKeyField
+                Keys.onEscapePressed: root.closeSettings()
+                Keys.onReturnPressed: root.saveSettings()
+              }
+            }
+          }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(4)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("settings.apiKey")
+              color: root.fgColor
+              opacity: 0.72
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+
+            Rectangle {
+              width: parent.width
+              height: Style.space(34)
+              radius: root.cornerRadius
+              color: Qt.rgba(root.fgColor.r, root.fgColor.g, root.fgColor.b, 0.08)
+
+              TextInput {
+                id: apiKeyField
+                anchors.fill: parent
+                anchors.margins: Style.space(8)
+                verticalAlignment: TextInput.AlignVCenter
+                echoMode: TextInput.PasswordEchoOnEdit
+                color: root.fgColor
+                selectionColor: root.accentBg
+                selectedTextColor: root.accentFg
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                clip: true
+                KeyNavigation.tab: googleApiKeyField
+                Keys.onEscapePressed: root.closeSettings()
+                Keys.onReturnPressed: root.saveSettings()
+              }
+            }
+          }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(4)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("settings.googleApiKey")
+              color: root.fgColor
+              opacity: 0.72
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+
+            Rectangle {
+              width: parent.width
+              height: Style.space(34)
+              radius: root.cornerRadius
+              color: Qt.rgba(root.fgColor.r, root.fgColor.g, root.fgColor.b, 0.08)
+
+              TextInput {
+                id: googleApiKeyField
+                anchors.fill: parent
+                anchors.margins: Style.space(8)
+                verticalAlignment: TextInput.AlignVCenter
+                echoMode: TextInput.PasswordEchoOnEdit
+                color: root.fgColor
+                selectionColor: root.accentBg
+                selectedTextColor: root.accentFg
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                clip: true
+                KeyNavigation.tab: deeplApiKeyField
+                Keys.onEscapePressed: root.closeSettings()
+                Keys.onReturnPressed: root.saveSettings()
+              }
+            }
+          }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(4)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("settings.deeplApiKey")
+              color: root.fgColor
+              opacity: 0.72
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+
+            Rectangle {
+              width: parent.width
+              height: Style.space(34)
+              radius: root.cornerRadius
+              color: Qt.rgba(root.fgColor.r, root.fgColor.g, root.fgColor.b, 0.08)
+
+              TextInput {
+                id: deeplApiKeyField
+                anchors.fill: parent
+                anchors.margins: Style.space(8)
+                verticalAlignment: TextInput.AlignVCenter
+                echoMode: TextInput.PasswordEchoOnEdit
                 color: root.fgColor
                 selectionColor: root.accentBg
                 selectedTextColor: root.accentFg
